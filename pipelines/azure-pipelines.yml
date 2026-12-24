@@ -10,6 +10,14 @@ pr:
 variables:
   PYTHON_VERSION: "3.11"
   INFRA_READER_DIR: "$(System.DefaultWorkingDirectory)/infra-reader"
+  K8S_MANIFESTS_DIR: "$(System.DefaultWorkingDirectory)/k8s"
+  # Azure resources (provisioned in this subscription)
+  AKS_RESOURCE_GROUP: "rg-meetsync-lab"
+  AKS_CLUSTER_NAME: "aks-meetsync"
+  AKS_NAMESPACE: "cloudops-production"
+  ACR_LOGIN_SERVER: "acrmeetsync69913.azurecr.io"
+  IMAGE_REPOSITORY: "$(ACR_LOGIN_SERVER)/cloudops/infra-reader"
+  IMAGE_TAG: "$(Build.BuildId)"
 
 stages:
   - stage: LintAndTest
@@ -46,12 +54,12 @@ stages:
             displayName: "Run unit tests"
 
   - stage: Build
-    displayName: "Build package"
+    displayName: "Build container image and package"
     dependsOn: LintAndTest
     condition: succeeded()
     jobs:
-      - job: BuildPackage
-        displayName: "Build wheel and sdist"
+      - job: BuildImage
+        displayName: "Build and push container image"
         pool:
           vmImage: "ubuntu-latest"
         steps:
@@ -70,13 +78,24 @@ stages:
             artifact: infra-reader-dist
             displayName: "Publish build artifacts"
 
+          - task: Docker@2
+            inputs:
+              containerRegistry: "acr-service-connection"
+              repository: "$(IMAGE_REPOSITORY)"
+              command: "buildAndPush"
+              Dockerfile: "$(INFRA_READER_DIR)/Dockerfile"
+              tags: |
+                $(IMAGE_TAG)
+                latest
+            displayName: "Build and push image to ACR"
+
   - stage: Deploy
-    displayName: "Deploy to Azure"
+    displayName: "Deploy to AKS pods"
     dependsOn: Build
     condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
     jobs:
-      - deployment: DeployInfraReader
-        displayName: "Deploy infra-reader"
+      - deployment: DeployToAKS
+        displayName: "Deploy infra-reader to AKS pods"
         pool:
           vmImage: "ubuntu-latest"
         environment: "cloudops-production"
@@ -84,12 +103,33 @@ stages:
           runOnce:
             deploy:
               steps:
-              - task: UsePythonVersion@0
+              - task: AzureCLI@2
                 inputs:
-                  versionSpec: "$(PYTHON_VERSION)"
-                displayName: "Use Python $(PYTHON_VERSION)"
+                  azureSubscription: "azure-service-connection"
+                  scriptType: "bash"
+                  scriptLocation: "inlineScript"
+                  inlineScript: |
+                    az aks get-credentials \
+                      --resource-group "$(AKS_RESOURCE_GROUP)" \
+                      --name "$(AKS_CLUSTER_NAME)" \
+                      --overwrite-existing
+                displayName: "Get AKS credentials"
 
               - script: |
-                  pip install "$(INFRA_READER_DIR)/dist/infra_reader-*.whl"
-                  infra-reader --version
-                displayName: "Install and verify package"
+                  kubectl apply -f "$(K8S_MANIFESTS_DIR)/infra-reader-deployment.yaml"
+                  kubectl apply -f "$(K8S_MANIFESTS_DIR)/infra-reader-service.yaml"
+                displayName: "Apply Kubernetes manifests"
+
+              - script: |
+                  kubectl set image deployment/infra-reader \
+                    infra-reader="$(IMAGE_REPOSITORY):$(IMAGE_TAG)" \
+                    -n "$(AKS_NAMESPACE)"
+                  kubectl rollout status deployment/infra-reader \
+                    -n "$(AKS_NAMESPACE)" --timeout=300s
+                displayName: "Roll out new image to AKS pods"
+
+              - script: |
+                  kubectl get pods -n "$(AKS_NAMESPACE)" -l app=infra-reader
+                  kubectl rollout status deployment/infra-reader \
+                    -n "$(AKS_NAMESPACE)"
+                displayName: "Verify AKS pods running"

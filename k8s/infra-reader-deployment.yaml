@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infra-reader
+  namespace: cloudops-production
+  labels:
+    app: infra-reader
+    component: infra-reader
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: infra-reader
+  template:
+    metadata:
+      labels:
+        app: infra-reader
+    spec:
+      containers:
+        - name: infra-reader
+          image: acrmeetsync69913.azurecr.io/cloudops/infra-reader:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - infra-reader
+          args:
+            - "scan"
+            - "--all"
+            - "--format"
+            - "json"
+          env:
+            - name: AIR_LOG_LEVEL
+              value: "INFO"
+            - name: AIR_COLOR_OUTPUT
+              value: "false"
+          resources:
+            limits:
+              cpu: 500m
+              memory: 256Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
