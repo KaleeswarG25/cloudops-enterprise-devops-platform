@@ -1,0 +1,95 @@
+trigger:
+  branch:
+    - main
+    - release/*
+
+pr:
+  branches:
+    - main
+
+variables:
+  PYTHON_VERSION: "3.11"
+  INFRA_READER_DIR: "$(System.DefaultWorkingDirectory)/infra-reader"
+
+stages:
+  - stage: LintAndTest
+    displayName: "Lint, typecheck, and unit tests"
+    jobs:
+      - job: PythonCI
+        displayName: "infra-reader CI"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "$(PYTHON_VERSION)"
+            displayName: "Use Python $(PYTHON_VERSION)"
+
+          - script: |
+              pip install -e "$(INFRA_READER_DIR)/.[dev]"
+            displayName: "Install infra-reader with dev deps"
+
+          - script: |
+              black --line-length 100 --check "$(INFRA_READER_DIR)/src" "$(INFRA_READER_DIR)/tests"
+            displayName: "Black format check"
+
+          - script: |
+              flake8 --max-line-length 100 "$(INFRA_READER_DIR)/src" "$(INFRA_READER_DIR)/tests"
+            displayName: "Flake8 lint"
+
+          - script: |
+              mypy --python-version 3.11 "$(INFRA_READER_DIR)/src/infra_reader/cli.py"
+            displayName: "Mypy typecheck (CLI)"
+
+          - script: |
+              pytest "$(INFRA_READER_DIR)/tests" -q
+            displayName: "Run unit tests"
+
+  - stage: Build
+    displayName: "Build package"
+    dependsOn: LintAndTest
+    condition: succeeded()
+    jobs:
+      - job: BuildPackage
+        displayName: "Build wheel and sdist"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "$(PYTHON_VERSION)"
+            displayName: "Use Python $(PYTHON_VERSION)"
+
+          - script: |
+              pip install build
+              cd "$(INFRA_READER_DIR)"
+              python -m build
+            displayName: "Build distribution packages"
+
+          - publish: "$(INFRA_READER_DIR)/dist"
+            artifact: infra-reader-dist
+            displayName: "Publish build artifacts"
+
+  - stage: Deploy
+    displayName: "Deploy to Azure"
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployInfraReader
+        displayName: "Deploy infra-reader"
+        pool:
+          vmImage: "ubuntu-latest"
+        environment: "cloudops-production"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+              - task: UsePythonVersion@0
+                inputs:
+                  versionSpec: "$(PYTHON_VERSION)"
+                displayName: "Use Python $(PYTHON_VERSION)"
+
+              - script: |
+                  pip install "$(INFRA_READER_DIR)/dist/infra_reader-*.whl"
+                  infra-reader --version
+                displayName: "Install and verify package"
